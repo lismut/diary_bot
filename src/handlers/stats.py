@@ -48,7 +48,7 @@ async def _load(period: str):
     start = end - timedelta(days=days_n)
     async with async_session() as session:
         days = await crud.get_days_range(session, start, end)
-    return days
+    return crud.completed_days(days)
 
 
 def _summary_text(days, period_name: str) -> str:

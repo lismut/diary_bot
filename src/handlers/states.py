@@ -15,4 +15,7 @@ class EntryStates(StatesGroup):
     hang_weight = State()
     hang_text = State()
     food = State()
+    # Режим раздела: все текстовые сообщения идут в выбранный раздел,
+    # пока не нажата кнопка «Готово» (или «Отмена»).
+    section = State()
     day_input = State()

@@ -56,6 +56,15 @@ BARE_DECIMAL_RE = re.compile(r"^\s*(\d{2,3})[.,](\d{1,2})\s*(?:кг|kg)?\s*$")
 QUALITY_RE = re.compile(r"(\d{1,2})\s*/\s*10")
 GRAMS_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:мл|ml|г|гр|грамм|g)\b", re.IGNORECASE)
 NUM_AFTER_RE = re.compile(r"^[^\d]{0,30}?(\d+(?:[.,]\d+)?)")
+# Явно указанный белок: «35г белка», «48 белок», «белок: 35», «белка 35г».
+PROTEIN_BEFORE_RE = re.compile(
+    r"(\d+(?:[.,]\d+)?)\s*(?:г|гр|грамм|g)?\s*(?:белка|белок|протеина|протеин)\b(?!\s*\d)",
+    re.IGNORECASE,
+)
+PROTEIN_AFTER_RE = re.compile(
+    r"\b(?:белок|белка)\s*[:=]?\s*(\d+(?:[.,]\d+)?)\s*(?:г|гр|грамм|g)?\b",
+    re.IGNORECASE,
+)
 GRADE_RE = re.compile(r"(?<![a-zа-я0-9])([678])\s*([abcабс])", re.IGNORECASE)
 # "5х6а" / "5x6a" / "5 6а" — количество трасс и категория.
 GRADE_COUNT_RE = re.compile(r"(\d+)?\s*[хx*×]?\s*([678])\s*([abcабс])", re.IGNORECASE)
@@ -216,11 +225,29 @@ def _grams_near(line: str, idx: int, alias_len: int) -> Optional[float]:
     return None
 
 
+def _explicit_protein(line: str) -> tuple[Optional[float], list[tuple[int, int]]]:
+    """Ищет явно указанный белок: значение и интервалы его упоминаний."""
+    low = line.lower()
+    value: Optional[float] = None
+    spans: list[tuple[int, int]] = []
+    for rx in (PROTEIN_BEFORE_RE, PROTEIN_AFTER_RE):
+        for m in rx.finditer(low):
+            # «яичный белок 100г» — это название продукта, а не явный белок
+            if rx is PROTEIN_AFTER_RE and low[:m.start()].rstrip().endswith("яичный"):
+                continue
+            spans.append((m.start(), m.end()))
+            if value is None:
+                value = _num(m.group(1))
+    return value, spans
+
+
 def extract_foods(line: str) -> list[dict]:
     low = line.lower()
+    explicit, protein_spans = _explicit_protein(line)
+    explicit_pos = protein_spans[0][0] if protein_spans else -1
     found = []
     used = set()
-    consumed: list[tuple[int, int]] = []
+    consumed: list[tuple[int, int]] = list(protein_spans)
     for _, rx, product in _load_foods():
         if product["name"] in used:
             continue
@@ -240,9 +267,18 @@ def extract_foods(line: str) -> list[dict]:
             "amount_grams": round(grams, 1),
             "protein_g": round(product.get("protein_per_100g", 0) * grams / 100, 1),
             "alcohol": bool(product.get("alcohol")),
+            "_pos": s,
         })
         used.add(product["name"])
         consumed.append((s, e))
+    if explicit is not None and found:
+        # В строке несколько продуктов — явный белок относится к ближайшему
+        # упоминанию продукта.
+        target = min(found, key=lambda f: abs(f["_pos"] - explicit_pos))
+        target["protein_g"] = round(explicit, 1)
+        target["protein_explicit"] = True
+    for f in found:
+        f.pop("_pos", None)
     return found
 
 
@@ -480,12 +516,14 @@ def parse_line(text: str, has_wake: bool = False, has_sleep: bool = False) -> li
 
 
 def _meal_line(food: dict, raw: str) -> ParsedLine:
+    note = ", указано" if food.get("protein_explicit") else ""
     return ParsedLine(
         MEAL,
         {"food_name": food["food_name"], "amount_grams": food["amount_grams"],
-         "protein_g": food["protein_g"], "alcohol": food.get("alcohol", False)},
+         "protein_g": food["protein_g"], "alcohol": food.get("alcohol", False),
+         "protein_explicit": bool(food.get("protein_explicit"))},
         raw,
-        f"🍽 {food['food_name']} {food['amount_grams']:g}г (+{food['protein_g']:g}г белка)",
+        f"🍽 {food['food_name']} {food['amount_grams']:g}г (+{food['protein_g']:g}г белка{note})",
     )
 
 
@@ -790,6 +828,47 @@ def line_meal(food: dict, raw: str) -> ParsedLine:
 
 def parse_food(raw: str) -> list[ParsedLine]:
     return [_meal_line(f, raw) for f in extract_foods(raw)]
+
+
+def parse_food_line(raw: str) -> list[ParsedLine]:
+    """Строка, введённая в режиме «Питание».
+
+    В режиме питание любая строка считается едой: если продукт неизвестен,
+    всё равно сохраняем его (белок — из явного указания или 0).
+    """
+    foods = extract_foods(raw)
+    if foods:
+        return [_meal_line(f, raw) for f in foods]
+    s = raw.strip()
+    if not s:
+        return []
+    explicit, _ = _explicit_protein(s)
+    m = GRAMS_RE.search(s)
+    grams = _num(m.group(1)) if m else None
+    name = GRAMS_RE.sub("", s)
+    name = PROTEIN_BEFORE_RE.sub("", name)
+    name = PROTEIN_AFTER_RE.sub("", name)
+    name = re.sub(r"[,;:]+$", "", name).strip(" ,;:-")
+    return [_meal_line({
+        "food_name": name or s,
+        "amount_grams": grams if grams is not None else 100,
+        "protein_g": round(explicit, 1) if explicit is not None else 0.0,
+        "protein_explicit": explicit is not None,
+        "alcohol": False,
+    }, raw)]
+
+
+def line_supplement(name: str) -> ParsedLine:
+    name = name.strip()
+    return ParsedLine(SUPPLEMENT, {"name": name}, name, f"✅ {name}")
+
+
+def parse_supplement_line(raw: str) -> list[ParsedLine]:
+    """Строка в режиме «Добавки»: известные добавки или весь текст целиком."""
+    names = _detect_supplements(raw.lower())
+    if names:
+        return [line_supplement(n) for n in names]
+    return [line_supplement(raw)] if raw.strip() else []
 
 
 def food_defaults(name: str) -> Optional[dict]:

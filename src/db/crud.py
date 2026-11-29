@@ -52,6 +52,17 @@ async def get_days_range(session: AsyncSession, start: date, end: date) -> list[
     return list(res.scalars().all())
 
 
+def completed_days(days: list[models.DayRecord], today: Optional[date] = None) -> list[models.DayRecord]:
+    """Только завершённые дни для аналитики.
+
+    Прошедшие дни считаются завершёнными; текущий — только если для него
+    указано время засыпания (значит, ввод за день закончен и активный день
+    сдвинулся). Незавершённый текущий день в статистику не попадает.
+    """
+    today = today or date.today()
+    return [d for d in days if d.date < today or (d.date == today and bool(d.sleep_time))]
+
+
 async def list_days(session: AsyncSession, limit: int = 30) -> list[models.DayRecord]:
     res = await session.execute(
         select(models.DayRecord).order_by(models.DayRecord.date.desc()).limit(limit)

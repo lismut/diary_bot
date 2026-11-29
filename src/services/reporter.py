@@ -169,6 +169,9 @@ class ReportService:
     async def post_analytics(self, days: list[models.DayRecord], period_name: str) -> bool:
         if not self.enabled:
             return True
+        # В аналитику только завершённые дни: текущий день, пока идёт ввод,
+        # не должен попадать в графики (в т.ч. в воскресенье до закрытия дня).
+        days = crud.completed_days(days)
         ok = True
         caption_prefix = f"📊 {period_name}"
 

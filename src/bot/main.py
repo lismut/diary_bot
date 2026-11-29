@@ -92,7 +92,7 @@ async def _backfill_history(bot: Bot):
         logger.info("День %s выгружен", d.date)
 
     if not analytics_done:
-        all_days = [d for d in days if d.date <= today]
+        all_days = crud.completed_days(days, today)
         try:
             analytics_ok = await rep.post_analytics(all_days, "за всё время")
         except Exception as e:
@@ -126,7 +126,7 @@ async def _weekly_analytics(bot: Bot):
     end = date.today()
     start = end - timedelta(days=7)
     async with async_session() as session:
-        days = await crud.get_days_range(session, start, end)
+        days = crud.completed_days(await crud.get_days_range(session, start, end))
     try:
         await ReportService(bot).post_analytics(days, "за неделю")
     except Exception as e:

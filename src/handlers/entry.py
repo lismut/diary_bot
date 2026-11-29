@@ -69,6 +69,7 @@ def _train_rows() -> list[list[InlineKeyboardButton]]:
     return [
         [InlineKeyboardButton(text="🏊 Бассейн", callback_data="train:pool")],
         [InlineKeyboardButton(text="✍️ Ввести упражнение", callback_data="train:add")],
+        [InlineKeyboardButton(text="🤸‍♂️ ЛФК", callback_data="section:lfk")],
     ]
 
 
@@ -135,8 +136,10 @@ _SECTION_INTRO = {
     "climbing": "🧗 <b>Лазание</b>\nВыбери категорию трассы (5, 6a…7c), затем результат: "
                 "флеш / не флеш / не залез.",
     "hangs": "🤸 <b>Висы</b>\nВыбери зацепку или введи текстом (дублируется в тренировку).",
-    "nutrition": "🍽 <b>Питание</b>\nЖми продукт из списка или введи текстом — белок посчитаю сам.",
-    "routines": "💊 <b>Добавки и рутины</b>\nОтмечай нажатием.",
+    "lfk": "🤸‍♂️ <b>ЛФК</b>\nПиши упражнения текстом — они уйдут и в тренировку.",
+    "nutrition": "🍽 <b>Питание</b>\nПиши что съел — все сообщения до «Готово» считаются едой. "
+                 "Белок посчитаю сам, а если укажешь «35г белка» — возьму твоё значение.",
+    "routines": "💊 <b>Добавки и рутины</b>\nОтмечай нажатием или пиши текстом.",
 }
 
 
@@ -148,6 +151,8 @@ async def _section_ui(section: str, day_date) -> tuple[str, list[list[InlineKeyb
         return intro, _climb_rows()
     if section == "hangs":
         return intro, _hang_rows()
+    if section == "lfk":
+        return intro, []
     if section == "nutrition":
         return intro, _food_rows()
     if section == "routines":
@@ -156,8 +161,8 @@ async def _section_ui(section: str, day_date) -> tuple[str, list[list[InlineKeyb
     return intro, []
 
 
-async def _section_view(section: str, day_date, message: Message, edit: bool = False):
-    """Показывает текущее состояние раздела с кнопками и «Готово»."""
+async def _section_payload(section: str, day_date) -> tuple[str, InlineKeyboardMarkup]:
+    """Текст и клавиатура экрана раздела."""
     intro, action_rows = await _section_ui(section, day_date)
     day = await _load_day(day_date)
     lines = sections.section_log_lines(day, section) if day else []
@@ -187,24 +192,82 @@ async def _section_view(section: str, day_date, message: Message, edit: bool = F
         if del_row:
             rows.append(del_row)
     rows.append([InlineKeyboardButton(text="✅ Готово", callback_data=f"entry:done:{section}")])
-    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
+
+async def _section_view(section: str, day_date, message: Message, edit: bool = False):
+    """Показывает текущее состояние раздела с кнопками и «Готово»."""
+    text, kb = await _section_payload(section, day_date)
     if edit:
         try:
-            await message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-            return
+            return await message.edit_text(text, reply_markup=kb, parse_mode="HTML")
         except Exception:
             pass
-    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+    return await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
-async def _add_to_section(bot, day_date, items, section: str, message: Message):
-    """Добавляет строки в раздел (без публикации) и перерисовывает раздел."""
+async def _enter_section(section: str, day_date, message: Message, state: FSMContext):
+    """Включает режим раздела: все строки идут сюда, пока не нажато «Готово»."""
+    await state.clear()
+    await state.set_state(EntryStates.section)
+    await state.update_data(section=section)
+    sent = await _section_view(section, day_date, message)
+    if sent is not None and getattr(sent, "message_id", None):
+        await state.update_data(section_chat_id=sent.chat.id, section_message_id=sent.message_id)
+
+
+async def _refresh_section(bot, section: str, day_date, state: FSMContext) -> bool:
+    """Обновляет уже показанный экран раздела, не плодя новые клавиатуры."""
+    data = await state.get_data()
+    chat_id, mid = data.get("section_chat_id"), data.get("section_message_id")
+    if not chat_id or not mid:
+        return False
+    text, kb = await _section_payload(section, day_date)
+    try:
+        await bot.edit_message_text(chat_id=chat_id, message_id=mid, text=text,
+                                    reply_markup=kb, parse_mode="HTML")
+        return True
+    except Exception:
+        pass
+    try:
+        sent = await bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML")
+        await state.update_data(section_chat_id=sent.chat.id, section_message_id=sent.message_id)
+    except Exception:
+        return False
+    return True
+
+
+async def _restore_section(state: FSMContext) -> None:
+    """Возвращает из пошагового подввода обратно в режим раздела."""
+    await state.set_state(EntryStates.section)
+
+
+def _parse_for_section(section: str, text: str) -> list[P.ParsedLine]:
+    """Любая строка в режиме раздела трактуется как строка этого раздела."""
+    lines = [s.strip() for s in text.splitlines() if s.strip()]
+    if section == "nutrition":
+        return [it for line in lines for it in P.parse_food_line(line)]
+    if section == "climbing":
+        return [it for line in lines for it in P.parse_line(line) if it.category == P.CLIMBING]
+    if section == "hangs":
+        return [it for line in lines for it in P.parse_line(line) if it.category == P.HANG]
+    if section == "routines":
+        return [it for line in lines for it in P.parse_supplement_line(line)]
+    if section == "lfk":
+        return [P.line_lfk(line) for line in lines]
+    return [P.line_training(line) for line in lines]  # training
+
+
+async def _add_to_section(bot, day_date, items, section: str, message: Message,
+                          state: FSMContext | None = None):
+    """Добавляет строки в раздел (без публикации) и обновляет экран раздела."""
     applied = await add_items(bot, day_date, items)
     if not applied:
         await message.answer("Не понял, попробуй ещё раз.", reply_markup=_cancel_kb())
-        return
-    await _section_view(section, day_date, message)
+        return []
+    if state is None or not await _refresh_section(bot, section, day_date, state):
+        await _section_view(section, day_date, message)
+    return applied
 
 
 async def _apply_and_publish(bot, day_date, items, section: str, message: Message,
@@ -433,17 +496,15 @@ async def on_steps(message: Message, state: FSMContext):
 # ================================================================ ТРЕНИРОВКА
 @router.message(F.text == BTN_TRAIN)
 async def menu_train(message: Message, state: FSMContext):
-    await state.clear()
     day_date = await active_day()
-    await _section_view("training", day_date, message)
+    await _enter_section("training", day_date, message, state)
 
 
 @router.callback_query(F.data == "train:pool")
 async def cb_train_pool(callback: CallbackQuery, state: FSMContext):
-    await state.clear()
     day_date = await active_day()
     item = P.line_exercise_name("Бассейн")
-    await _add_to_section(callback.bot, day_date, [item], "training", callback.message)
+    await _add_to_section(callback.bot, day_date, [item], "training", callback.message, state)
     await callback.answer("Бассейн записан")
 
 
@@ -460,17 +521,24 @@ async def cb_train_add(callback: CallbackQuery, state: FSMContext):
 
 @router.message(EntryStates.exercise, F.text)
 async def on_exercise(message: Message, state: FSMContext):
-    await state.clear()
+    await _restore_section(state)
     day_date = await active_day()
-    await _add_to_section(message.bot, day_date, [P.line_training(message.text)], "training", message)
+    await _add_to_section(message.bot, day_date, [P.line_training(message.text)],
+                          "training", message, state)
+
+
+@router.callback_query(F.data == "section:lfk")
+async def cb_enter_lfk(callback: CallbackQuery, state: FSMContext):
+    day_date = await active_day()
+    await _enter_section("lfk", day_date, callback.message, state)
+    await callback.answer()
 
 
 # ================================================================ ЛАЗАНИЕ
 @router.message(F.text == BTN_CLIMB)
 async def menu_climb(message: Message, state: FSMContext):
-    await state.clear()
     day_date = await active_day()
-    await _section_view("climbing", day_date, message)
+    await _enter_section("climbing", day_date, message, state)
 
 
 @router.callback_query(F.data.startswith("climb:g:"))
@@ -497,7 +565,7 @@ async def cb_climb_other(callback: CallbackQuery, state: FSMContext):
 async def _save_climb(bot, message: Message, state: FSMContext, kind: str, attempts: int | None = None):
     data = await state.get_data()
     grade = data.get("grade")
-    await state.clear()
+    await _restore_section(state)
     if not grade:
         await message.answer("Не понял категорию. Начни заново из раздела «Лазание».")
         return
@@ -505,7 +573,7 @@ async def _save_climb(bot, message: Message, state: FSMContext, kind: str, attem
         attempts = 1
     day_date = await active_day()
     item = P.line_climb_route(grade, int(attempts or 1), kind)
-    await _add_to_section(bot, day_date, [item], "climbing", message)
+    await _add_to_section(bot, day_date, [item], "climbing", message, state)
 
 
 @router.callback_query(F.data.startswith("climb:kind:"))
@@ -557,17 +625,16 @@ async def on_climb_text(message: Message, state: FSMContext):
         await message.answer("Не понял. Напр. <code>5х6а</code> или <code>6с флеш</code>",
                              parse_mode="HTML", reply_markup=_cancel_kb())
         return
-    await state.clear()
+    await _restore_section(state)
     day_date = await active_day()
-    await _add_to_section(message.bot, day_date, items, "climbing", message)
+    await _add_to_section(message.bot, day_date, items, "climbing", message, state)
 
 
 # ================================================================ ВИСЫ
 @router.message(F.text == BTN_HANG)
 async def menu_hang(message: Message, state: FSMContext):
-    await state.clear()
     day_date = await active_day()
-    await _section_view("hangs", day_date, message)
+    await _enter_section("hangs", day_date, message, state)
 
 
 @router.callback_query(F.data.startswith("hang:h:"))
@@ -597,9 +664,9 @@ async def on_hang_weight(message: Message, state: FSMContext):
     m = re.search(r"(\d+(?:[.,]\d+)?)", message.text)
     weight = float(m.group(1).replace(",", ".")) if m else None
     item = P.line_hang(hold, weight, f"Висы {hold} {message.text.strip()}")
-    await state.clear()
+    await _restore_section(state)
     day_date = await active_day()
-    await _add_to_section(message.bot, day_date, [item], "hangs", message)
+    await _add_to_section(message.bot, day_date, [item], "hangs", message, state)
 
 
 @router.message(EntryStates.hang_text, F.text)
@@ -609,17 +676,16 @@ async def on_hang_text(message: Message, state: FSMContext):
         await message.answer("Не понял. Напр. <code>Висы 10мм 10кг 5х10/50</code>",
                              parse_mode="HTML", reply_markup=_cancel_kb())
         return
-    await state.clear()
+    await _restore_section(state)
     day_date = await active_day()
-    await _add_to_section(message.bot, day_date, items, "hangs", message)
+    await _add_to_section(message.bot, day_date, items, "hangs", message, state)
 
 
 # ================================================================ ПИТАНИЕ
 @router.message(F.text == BTN_FOOD)
 async def menu_food(message: Message, state: FSMContext):
-    await state.clear()
     day_date = await active_day()
-    await _section_view("nutrition", day_date, message)
+    await _enter_section("nutrition", day_date, message, state)
 
 
 @router.callback_query(F.data.startswith("food:q:"))
@@ -630,7 +696,7 @@ async def cb_food_quick(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Не нашёл продукт", show_alert=True)
         return
     day_date = await active_day()
-    await _add_to_section(callback.bot, day_date, [item], "nutrition", callback.message)
+    await _add_to_section(callback.bot, day_date, [item], "nutrition", callback.message, state)
     await callback.answer("Записал")
 
 
@@ -645,15 +711,15 @@ async def cb_food_add(callback: CallbackQuery, state: FSMContext):
 
 @router.message(EntryStates.food, F.text)
 async def on_food(message: Message, state: FSMContext):
-    items = P.parse_food(message.text)
+    items = P.parse_food_line(message.text)
     if not items:
         await message.answer(
             "Не нашёл продуктов. Попробуй иначе, напр. <code>Творог 250г</code>",
             parse_mode="HTML", reply_markup=_cancel_kb())
         return
-    await state.clear()
+    await _restore_section(state)
     day_date = await active_day()
-    await _add_to_section(message.bot, day_date, items, "nutrition", message)
+    await _add_to_section(message.bot, day_date, items, "nutrition", message, state)
 
 
 # ================================================================ ДОБАВКИ
@@ -689,9 +755,8 @@ async def _completed_names(day_date) -> set[str]:
 
 @router.message(F.text == BTN_SUPP)
 async def menu_supp(message: Message, state: FSMContext):
-    await state.clear()
     day_date = await active_day()
-    await _section_view("routines", day_date, message)
+    await _enter_section("routines", day_date, message, state)
 
 
 @router.callback_query(F.data.startswith("supp:t:"))
@@ -712,7 +777,7 @@ async def cb_supp_noop(callback: CallbackQuery):
 
 # ================================================================ ОПРОСЫ
 # Кнопки из проактивных опросов (см. src/handlers/survey.py).
-_SURVEY_SECTIONS = ("training", "nutrition", "routines", "hangs", "climbing")
+_SURVEY_SECTIONS = ("training", "nutrition", "routines", "hangs", "climbing", "lfk")
 
 
 @router.callback_query(F.data == "survey:steps")
@@ -730,7 +795,50 @@ async def cb_survey_open(callback: CallbackQuery, state: FSMContext):
     if section not in _SURVEY_SECTIONS:
         await callback.answer("Не понял", show_alert=True)
         return
-    await state.clear()
     day_date = await active_day()
-    await _section_view(section, day_date, callback.message)
+    await _enter_section(section, day_date, callback.message, state)
     await callback.answer()
+
+
+# ================================================================ РЕЖИМ РАЗДЕЛА
+# Регистрируем последним: кнопки меню и команды выше должны переключать раздел,
+# а не попадать сюда как текст.
+_SECTION_HINTS = {
+    "nutrition": "напр. <code>Творог 250г 35г белка</code>",
+    "climbing": "напр. <code>5х6а</code> или <code>6б не залез 4</code>",
+    "hangs": "напр. <code>Висы 10мм 10кг 5х10/50</code>",
+    "training": "напр. <code>Гиря вбок 3х3 12кг</code>",
+    "lfk": "напр. <code>ЛФК с лентой 3х15</code>",
+    "routines": "напр. <code>Креатин, коллаген</code>",
+}
+
+
+@router.message(EntryStates.section, F.text & ~F.text.startswith("/"))
+async def on_section_text(message: Message, state: FSMContext):
+    section = (await state.get_data()).get("section")
+    if section not in _SECTION_HINTS:
+        # Состояние без раздела (например, после перезапуска) — обычный ввод.
+        await state.clear()
+        async with async_session() as session:
+            d = await common.get_active_date(session)
+            _, applied = await common.apply_text(session, d, message.text)
+        if applied:
+            await common.answer_long(message, confirmation(d, applied), parse_mode="HTML")
+            await common.publish_sections_for(message.bot, d, applied, always_diary=True)
+        return
+
+    items = _parse_for_section(section, message.text)
+    if not items:
+        await message.answer(
+            f"Не распознал в этом разделе. {_SECTION_HINTS[section]}\n"
+            "Чтобы выйти из режима, нажми «Готово» или /cancel.",
+            parse_mode="HTML", reply_markup=_cancel_kb())
+        return
+
+    day_date = await active_day()
+    applied = await _add_to_section(message.bot, day_date, items, section, message, state)
+    if applied:
+        await message.answer(
+            "✅ " + html.escape(" · ".join(it.display for it in applied))
+            + "\n<i>Продолжай писать строки — «Готово» отправит раздел в отчёт.</i>",
+            parse_mode="HTML")
