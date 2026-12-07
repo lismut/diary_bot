@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from datetime import date, timedelta
 import html
 import logging
 import re
@@ -28,6 +29,7 @@ from src.handlers.common import (
     add_items, confirmation, active_day,
 )
 from src.handlers.states import EntryStates
+from src.handlers.survey import morning_wake_keyboard
 from src.utils.helpers import format_date_ru
 
 router = Router()
@@ -342,21 +344,22 @@ async def _ask_sleep_quality(message: Message):
     await message.answer("😴 Оцени качество сна (1–10):", reply_markup=_quality_keyboard())
 
 
-async def _record_sleep_time(bot, message: Message, mode: str, t: str):
-    """Записывает время пробуждения/засыпания и публикует раздел «Сон».
+async def _ask_wake(message: Message):
+    await message.answer(
+        "⏰ Во сколько проснулся? Жми кнопку или напиши своё время текстом.",
+        parse_mode="HTML", reply_markup=morning_wake_keyboard())
 
-    После времени засыпания активный день переключается на следующий:
-    ввели для сегодня — активным станет завтра, для вчера — сегодня.
-    """
-    day_date = await active_day()
+
+async def _ask_weight(message: Message):
+    await message.answer("⚖️ Какой утренний вес? Напр. <code>78.1</code>",
+                         parse_mode="HTML", reply_markup=_cancel_kb())
+
+
+async def _record_sleep_time(bot, message: Message, mode: str, t: str, day_date: date | None = None):
+    """Записывает время пробуждения/засыпания и публикует раздел «Сон»."""
+    day_date = day_date or await active_day()
     items = [P.line_wake(t) if mode == "wake" else P.line_sleep_time(t)]
     await _apply_and_publish(bot, day_date, items, "sleep", message)
-    if mode == "sleep":
-        new_day = await common.shift_active_after_sleep(day_date)
-        await message.answer(
-            f"📅 Активный день: <b>{format_date_ru(new_day)}</b> (день после засыпания).",
-            parse_mode="HTML",
-        )
 
 
 @router.message(F.text == BTN_SLEEP)
@@ -388,6 +391,46 @@ async def cb_sleep_def_sleep(callback: CallbackQuery, state: FSMContext):
     await callback.answer("Записал")
 
 
+# --- утренний опрос: засыпание (вчера) -> пробуждение -> качество -> вес ---
+@router.callback_query(F.data == "survey:sleep_yday_def")
+async def cb_survey_sleep_yday_def(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    yesterday = date.today() - timedelta(days=1)
+    await _record_sleep_time(callback.bot, callback.message, "sleep", DEFAULT_SLEEP, day_date=yesterday)
+    await callback.answer("Записал")
+    await _ask_wake(callback.message)
+
+
+@router.callback_query(F.data == "survey:sleep_yday_other")
+async def cb_survey_sleep_yday_other(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(EntryStates.sleep_time)
+    await state.update_data(mode="sleep_prev_morning")
+    await callback.message.answer(
+        "🌙 Во сколько вчера заснул? Напр. <code>00:30</code>",
+        parse_mode="HTML", reply_markup=_cancel_kb())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "survey:wake_def")
+async def cb_survey_wake_def(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await _record_sleep_time(callback.bot, callback.message, "wake", DEFAULT_WAKE)
+    await callback.answer("Записал")
+    await state.set_state(EntryStates.sleep_quality)
+    await state.update_data(then_weight=True)
+    await _ask_sleep_quality(callback.message)
+
+
+@router.callback_query(F.data == "survey:wake_other")
+async def cb_survey_wake_other(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(EntryStates.sleep_time)
+    await state.update_data(mode="wake_morning")
+    await callback.message.answer(
+        "⏰ Во сколько проснулся? Напиши время, напр. <code>7:30</code>",
+        parse_mode="HTML", reply_markup=_cancel_kb())
+    await callback.answer()
+
+
 @router.callback_query(F.data == "sleep:wake")
 async def cb_sleep_wake(callback: CallbackQuery, state: FSMContext):
     await state.set_state(EntryStates.sleep_time)
@@ -415,11 +458,15 @@ async def cb_sleep_quality(callback: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("sleep:q:"))
 async def cb_sleep_q(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
     q = int(callback.data.split(":")[2])
     await state.clear()
     day_date = await active_day()
     await _apply_and_publish(callback.bot, day_date, [P.line_sleep_quality(q)], "sleep", callback.message)
     await callback.answer("Записал")
+    if data.get("then_weight"):
+        await state.set_state(EntryStates.weight)
+        await _ask_weight(callback.message)
 
 
 @router.message(EntryStates.sleep_time, F.text)
@@ -432,6 +479,20 @@ async def on_sleep_time(message: Message, state: FSMContext):
                              parse_mode="HTML", reply_markup=_cancel_kb())
         return
     await state.clear()
+
+    if mode == "sleep_prev_morning":
+        yesterday = date.today() - timedelta(days=1)
+        await _record_sleep_time(message.bot, message, "sleep", t, day_date=yesterday)
+        await _ask_wake(message)
+        return
+
+    if mode == "wake_morning":
+        await _record_sleep_time(message.bot, message, "wake", t)
+        await state.set_state(EntryStates.sleep_quality)
+        await state.update_data(then_weight=True)
+        await _ask_sleep_quality(message)
+        return
+
     await _record_sleep_time(message.bot, message, mode, t)
     # качество сна спрашиваем только после времени пробуждения
     if mode == "wake":
@@ -441,6 +502,7 @@ async def on_sleep_time(message: Message, state: FSMContext):
 
 @router.message(EntryStates.sleep_quality, F.text)
 async def on_sleep_quality(message: Message, state: FSMContext):
+    data = await state.get_data()
     q = P.parse_quality_value(message.text)
     if not q:
         await message.answer("Не понял оценку. Напиши число от 1 до 10.",
@@ -449,6 +511,9 @@ async def on_sleep_quality(message: Message, state: FSMContext):
     await state.clear()
     day_date = await active_day()
     await _apply_and_publish(message.bot, day_date, [P.line_sleep_quality(q)], "sleep", message)
+    if data.get("then_weight"):
+        await state.set_state(EntryStates.weight)
+        await _ask_weight(message)
 
 
 # ================================================================ ВЕС

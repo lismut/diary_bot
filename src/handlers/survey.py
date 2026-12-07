@@ -16,12 +16,24 @@ from src.config import settings
 from src.db.base import async_session
 from src.handlers import common
 
+DEFAULT_SLEEP = "00:30"
+
 logger = logging.getLogger(__name__)
 
 
+DEFAULT_WAKE = "07:30"
+
+
 def morning_keyboard() -> InlineKeyboardMarkup:
+    # Без кнопки «Другое»: можно нажать время по умолчанию или написать своё.
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⏰ Проснулся в 07:30", callback_data="sleep:def:wake")],
+        [InlineKeyboardButton(text=f"🌙 Заснул в {DEFAULT_SLEEP}", callback_data="survey:sleep_yday_def")],
+    ])
+
+
+def morning_wake_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"⏰ Проснулся в {DEFAULT_WAKE}", callback_data="survey:wake_def")],
     ])
 
 
@@ -31,7 +43,6 @@ def evening_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="💊 Добавки", callback_data="survey:open:routines"),
          InlineKeyboardButton(text="🍽 Еда", callback_data="survey:open:nutrition")],
         [InlineKeyboardButton(text="💪 Тренировка", callback_data="survey:open:training")],
-        [InlineKeyboardButton(text="🌙 Заснул в 00:30", callback_data="sleep:def:sleep")],
     ])
 
 
@@ -55,7 +66,7 @@ async def send_morning(bot: Bot) -> None:
     try:
         await bot.send_message(
             settings.MAIN_CHAT_ID,
-            "☀️ Доброе утро! Во сколько проснулся? И как спал (1–10)?\n"
+            "☀️ Доброе утро! Сначала во сколько вчера заснул? "
             "Жми кнопку или напиши своё время текстом.",
             reply_markup=morning_keyboard(),
         )
@@ -70,9 +81,7 @@ async def send_evening(bot: Bot) -> None:
     try:
         await bot.send_message(
             settings.MAIN_CHAT_ID,
-            "🌙 Итоги дня: сколько шагов, добавки, еда, тренировка? "
-            "И во сколько собираешься засыпать?\n"
-            "Жми кнопку или напиши своё время текстом.",
+            "🌙 Итоги дня: сколько шагов, добавки, еда, тренировка?",
             reply_markup=evening_keyboard(),
         )
     except Exception as e:  # noqa: BLE001
