@@ -168,14 +168,14 @@ async def main():
             CronTrigger(day_of_week="mon-fri",
                         hour=settings.MORNING_WEEKDAY_HOUR,
                         minute=settings.MORNING_WEEKDAY_MINUTE),
-            args=[bot], id="morning_weekday",
+            args=[bot, dp], id="morning_weekday",
         )
         scheduler.add_job(
             survey.send_morning,
             CronTrigger(day_of_week="sat,sun",
                         hour=settings.MORNING_WEEKEND_HOUR,
                         minute=settings.MORNING_WEEKEND_MINUTE),
-            args=[bot], id="morning_weekend",
+            args=[bot, dp], id="morning_weekend",
         )
         scheduler.add_job(
             survey.send_evening,

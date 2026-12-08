@@ -398,17 +398,12 @@ async def cb_survey_sleep_yday_def(callback: CallbackQuery, state: FSMContext):
     yesterday = date.today() - timedelta(days=1)
     await _record_sleep_time(callback.bot, callback.message, "sleep", DEFAULT_SLEEP, day_date=yesterday)
     await callback.answer("Записал")
+    await state.set_state(EntryStates.sleep_time)
+    await state.update_data(mode="wake_morning")
     await _ask_wake(callback.message)
 
 
-@router.callback_query(F.data == "survey:sleep_yday_other")
-async def cb_survey_sleep_yday_other(callback: CallbackQuery, state: FSMContext):
-    await state.set_state(EntryStates.sleep_time)
-    await state.update_data(mode="sleep_prev_morning")
-    await callback.message.answer(
-        "🌙 Во сколько вчера заснул? Напр. <code>00:30</code>",
-        parse_mode="HTML", reply_markup=_cancel_kb())
-    await callback.answer()
+# (время можно ввести текстом — кнопка «Другое» не нужна)
 
 
 @router.callback_query(F.data == "survey:wake_def")
@@ -483,6 +478,8 @@ async def on_sleep_time(message: Message, state: FSMContext):
     if mode == "sleep_prev_morning":
         yesterday = date.today() - timedelta(days=1)
         await _record_sleep_time(message.bot, message, "sleep", t, day_date=yesterday)
+        await state.set_state(EntryStates.sleep_time)
+        await state.update_data(mode="wake_morning")
         await _ask_wake(message)
         return
 

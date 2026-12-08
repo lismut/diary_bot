@@ -10,11 +10,14 @@ import logging
 from datetime import date
 
 from aiogram import Bot
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.base import StorageKey
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from src.config import settings
 from src.db.base import async_session
 from src.handlers import common
+from src.handlers.states import EntryStates
 
 DEFAULT_SLEEP = "00:30"
 
@@ -59,7 +62,23 @@ async def _advance_active_to_today() -> None:
             await common.set_active_day(session, date.today())
 
 
-async def send_morning(bot: Bot) -> None:
+async def _start_morning_state(dp, bot: Bot) -> None:
+    """Включает ожидание времени засыпания, чтобы текстовый ответ попал в опрос.
+
+    Сообщение опроса шлёт планировщик, поэтому FSM-состояние выставляем вручную
+    для личного чата: иначе свободный текст уйдёт в обычный ввод (fallback).
+    """
+    key = StorageKey(
+        bot_id=bot.id,
+        chat_id=settings.MAIN_CHAT_ID,
+        user_id=settings.MAIN_CHAT_ID,
+    )
+    ctx = FSMContext(storage=dp.storage, key=key)
+    await ctx.set_state(EntryStates.sleep_time)
+    await ctx.set_data({"mode": "sleep_prev_morning"})
+
+
+async def send_morning(bot: Bot, dp=None) -> None:
     if not settings.SURVEYS_ENABLED or not settings.MAIN_CHAT_ID:
         return
     await _advance_active_to_today()
@@ -72,6 +91,12 @@ async def send_morning(bot: Bot) -> None:
         )
     except Exception as e:  # noqa: BLE001
         logger.error("Утренний опрос не отправлен: %s", e)
+        return
+    if dp is not None:
+        try:
+            await _start_morning_state(dp, bot)
+        except Exception as e:  # noqa: BLE001
+            logger.error("Не удалось включить ожидание ответа на утренний опрос: %s", e)
 
 
 async def send_evening(bot: Bot) -> None:
